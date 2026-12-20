@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import dialogPolyfill from 'dialog-polyfill';
 import 'dialog-polyfill/dist/dialog-polyfill.css';
 import version from './version.txt?raw';
+import { captureEntrance } from './entrance';
 
 const Markdown = React.lazy(() => import('./Markdown'));
 
@@ -41,7 +42,10 @@ function Icon({ name, revision, fallback }) {
   return filename ? <img src={iconUrl(filename, revision)} alt="" onError={() => setFailed(true)} decoding="async" /> : null;
 }
 
+const resumeEntrance = captureEntrance(document.getElementById('root'));
+
 function App() {
+  useLayoutEffect(() => resumeEntrance(document.getElementById('root')), []);
   const [snapshot, setSnapshot] = useState(() => {
     const initial = document.getElementById('site-snapshot');
     return initial ? JSON.parse(initial.textContent) : null;

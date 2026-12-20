@@ -102,7 +102,8 @@ def initial_document(template: str, data: dict) -> str:
     snapshot = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     initial = f'''<div id="root"><div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div>{header}{sections}</div>
     <script id="site-snapshot" type="application/json">{snapshot}</script>
-    <script>if (document.documentElement.dataset.theme === 'dark') {{
+    <script>requestAnimationFrame(function() {{ window.navEntranceStartedAt = performance.now(); }});
+    if (document.documentElement.dataset.theme === 'dark') {{
       var button = document.querySelector('.theme-toggle');
       if (button) {{ button.title = '切换为浅色模式'; button.setAttribute('aria-label', '切换为浅色模式'); button.querySelector('img').src = '/icons/site/moon.svg?v={data['revision']}'; }}
     }}</script>'''
