@@ -38,22 +38,15 @@ function highlightedLines(source, language) {
   return lines;
 }
 
-function renderTokens(nodes) {
-  return nodes.map((node, index) => node.type === 'text' ? node.value :
-    <span key={index} className={node.properties?.className?.join(' ')}>{renderTokens(node.children)}</span>);
-}
-
 function HighlightedCode({ className, children }) {
   const isBlock = React.useContext(CodeBlockContext);
   const source = String(children ?? '');
   const language = /language-([^\s]+)/.exec(className || '')?.[1]?.toLowerCase();
-  const tokens = React.useMemo(() => !language || !highlighter.registered(language)
-    ? source : renderTokens(highlighter.highlight(language, source).children), [language, source]);
   const lines = React.useMemo(() => isBlock ? highlightedLines(source, language) : null, [isBlock, language, source]);
   if (lines) return <code className={className}>{lines.map((line, lineIndex) =>
     <span className="code-line" key={lineIndex}><span className="code-line-content">{line.map(({ value, classes }, tokenIndex) =>
       classes.length ? <span key={tokenIndex} className={classes.join(' ')}>{value}</span> : value)}</span></span>)}</code>;
-  return <code className={className}>{tokens}</code>;
+  return <code className={className}>{source}</code>;
 }
 
 function MarkdownImage({ src, ...props }) {
@@ -106,7 +99,7 @@ function CodeBlock({ children }) {
     return () => clearTimeout(resetTimer.current);
   }, [children]);
   async function copy() {
-    const source = pre.current.textContent;
+    const source = Array.from(pre.current.querySelectorAll('.code-line-content'), line => line.textContent).join('\n');
     try {
       if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(source);
       else {

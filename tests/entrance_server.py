@@ -8,7 +8,8 @@ from backend.main import initial_document
 
 site = {"appearance": {"title": "Animation test", "kicker": "ACM", "description": ""}, "sections": [
     {"title": str(section), "visibility": "public", "width": 2, "columns": 1, "items": [
-        {"name": f"Card {index}", "type": "info" if index == 2 else "link", "url": "" if index == 2 else "https://example.com", "content": "Hello", "description": "Details", "icon": "link.svg"}
+        {"name": f"Card {index}", "type": "info" if index == 2 else "link", "url": "" if index == 2 else "https://example.com",
+         "content": "```cpp\nint a;\n\n  int b;\n```", "description": "Details", "icon": "link.svg"}
         for index in range(3)]} for section in range(2)]}
 data = {"site": site, "revision": "1", "build": "fixture", "visit_count": 0, "stale": False}
 class Handler(SimpleHTTPRequestHandler):

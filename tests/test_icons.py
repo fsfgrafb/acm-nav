@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import tomlkit
 from backend.config import read_config, collect_icon_updates, apply_icon_updates, load_site, download_icon, fetch_icon_data
-from backend.main import LiveSite, initial_document, seconds_until_icon_refresh
+from backend.main import fingerprint, LiveSite, initial_document, seconds_until_icon_refresh
 
 
 def config_text(items):
@@ -69,6 +69,21 @@ class IconTests(unittest.TestCase):
         items = read_config(self.path, self.root).sections[0].items
         self.assertEqual([item.icon for item in items], ['Auto.png', 'custom.svg'])
 
+    def test_invalid_config_keeps_previous_site_and_recovers(self):
+        live = LiveSite(self.root, self.path)
+        self.path.write_text(config_text([('First', None)]))
+        live.refresh()
+        for broken in ('sections = 42', '[[sections]]\ntitle="x"\n[[sections.items]]\nname="x"\nurl=123'):
+            self.path.write_text(broken)
+            with self.assertLogs("uvicorn.error", level="WARNING"):
+                live.refresh()
+            self.assertEqual(live.site['sections'][0]['items'][0]['name'], 'First')
+            self.assertEqual(self.path.read_text(), broken)
+        self.path.write_text(config_text([('Next', None)]))
+        live.refresh()
+        self.assertIsNone(live.error)
+        self.assertEqual(live.site['sections'][0]['items'][0]['name'], 'Next')
+
     def test_new_edit_is_not_overwritten(self):
         self.path.write_text(config_text([('Before', None)]), encoding='utf-8')
         original = self.path.read_text()
@@ -115,6 +130,16 @@ class IconTests(unittest.TestCase):
             self.assertEqual(download_icon(page, 'Name', self.root), 'Name.ico')
         self.assertEqual(opener.open.call_count, 3)
         self.assertEqual(opener.open.call_args.args[0].get_header('Referer'), page)
+
+    def test_html_with_inline_svg_is_not_saved_as_an_icon(self):
+        page = 'https://example.com/'
+        with patch('backend.config.fetch_icon_data', side_effect=[
+            (b'<link rel="icon" href="/bad">', 'text/html', page),
+            (b'<html><svg /></html>', 'text/html', page),
+            (b'<svg xmlns="http://www.w3.org/2000/svg"/>', 'text/plain', page),
+        ]), self.assertLogs('uvicorn.error', level='WARNING'):
+            self.assertEqual(download_icon(page, 'Card', self.root), 'Card.svg')
+        self.assertTrue((self.root / 'Card.svg').read_bytes().startswith(b'<svg'))
 
     def test_not_found_does_not_retry(self):
         from unittest.mock import Mock
@@ -167,7 +192,7 @@ class LiveIconTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.wait_for(live.icon_download, 5)
             self.assertEqual(len(calls), 2)
-            self.assertEqual(live.known_config, path.read_text(encoding='utf-8'))
+            self.assertEqual(live.known_config_fingerprint, fingerprint([path]))
 
     async def test_upload_publishes_without_refetch_and_config_edit_refetches(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -4,9 +4,11 @@ import ipaddress
 import logging
 import re
 import time
+from xml.etree import ElementTree
 import tomlkit
 from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import CookieJar
+from http.client import HTTPException
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
@@ -127,6 +129,12 @@ class Item(Model):
                 values["icon"] = "info.svg"
         return values
 
+    @field_validator("url")
+    @classmethod
+    def unwrap_link(cls, value):
+        match = re.fullmatch(r"\[[^]]*\]\((https?://[^)]+)\)", value)
+        return match.group(1) if match else value
+
     @model_validator(mode="after")
     def check_content(self):
         parsed = urlsplit(self.url)
@@ -241,7 +249,7 @@ def download_icon(url: str, name: str, directory: Path) -> str | None:
         page, content_type, final_url = fetch_icon_data(opener, url, 512 * 1024)
         if content_type in {"text/html", "application/xhtml+xml"}:
             parser.feed(page.decode("utf-8", errors="ignore"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         log.warning("图标网页读取失败 [%s] %s：%s", name, url, exc)
     candidates = []
     if parser.href:
@@ -251,7 +259,7 @@ def download_icon(url: str, name: str, directory: Path) -> str | None:
         if urlsplit(icon_url).scheme not in {"http", "https"}:
             continue
         try:
-            data, content_type, image_url = fetch_icon_data(opener, icon_url, 2 * 1024 * 1024 + 1, final_url)
+            data, content_type, _ = fetch_icon_data(opener, icon_url, 2 * 1024 * 1024 + 1, final_url)
             # Cockpit 的 /favicon.ico 可能实际是 PNG，且标记为 text/plain。
             # 优先识别二进制图片签名，避免依赖错误的 MIME 和扩展名。
             for signature, detected_type in (
@@ -268,18 +276,24 @@ def download_icon(url: str, name: str, directory: Path) -> str | None:
                 content_type = "image/webp"
             elif data[4:8] == b"ftyp" and data[8:12] in {b"avif", b"avis"}:
                 content_type = "image/avif"
-            elif re.search(rb"<svg(?:\s|>)", data[:4096]):
-                content_type = "image/svg+xml"
-            if not data or len(data) > 2 * 1024 * 1024 or not content_type.startswith("image/"):
+            if not data or len(data) > 2 * 1024 * 1024:
                 raise ValueError(f"无效图标响应：{content_type}，{len(data)} 字节")
+            if content_type == "image/svg+xml" or (data.lstrip().startswith(b"<") and b"<svg" in data[:4096]):
+                # 部分站点对不存在的 favicon 返回带内联 SVG 的 HTML 首页。
+                try:
+                    tag = ElementTree.fromstring(data).tag
+                except (ElementTree.ParseError, LookupError) as exc:
+                    raise ValueError("无效 SVG 图标") from exc
+                if tag not in {"svg", "{http://www.w3.org/2000/svg}svg"}:
+                    raise ValueError("图标不是独立 SVG")
+                content_type = "image/svg+xml"
             suffix = {"image/svg+xml": ".svg", "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/avif": ".avif", "image/x-icon": ".ico", "image/vnd.microsoft.icon": ".ico"}.get(content_type)
             if suffix is None:
-                suffix = Path(urlsplit(image_url).path).suffix.lower()
-                suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".ico"
+                raise ValueError(f"不支持的图标类型：{content_type}")
             filename = name + suffix
             directory.mkdir(parents=True, exist_ok=True)
             (directory / filename).write_bytes(data)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, HTTPException) as exc:
             log.warning("图标下载失败 [%s] %s：%s", name, icon_url, exc)
             continue
         log.info("图标下载成功 [%s]：%s", name, filename)
@@ -290,19 +304,17 @@ def download_icon(url: str, name: str, directory: Path) -> str | None:
 def read_config(path: Path, root: Path | None = None) -> Config:
     original = path.read_text(encoding="utf-8-sig")
     document = tomlkit.parse(original)
-    for section in document.get("sections", []):
-        section.setdefault("width", 2)
-        section.setdefault("columns", 1)
-        for item in section.get("items", []):
-            migrate_icon_field(item)
-            match = re.fullmatch(r"\[[^]]*\]\((https?://[^)]+)\)", item.get("url") or "")
-            if match:
-                item["url"] = match.group(1)
+    # 先验证类型，再遍历和规范化，避免错误的 TOML 结构终止文件监听。
     result = Config.model_validate(document.unwrap())
-    for section, validated_section in zip(document.get("sections", []), result.sections):
-        for item, validated_item in zip(section.get("items", []), validated_section.items):
-            if validated_item.type == "info" and not item.get("icon"):
-                item["icon"] = validated_item.icon
+    for section, valid in zip(document.get("sections", []), result.sections):
+        section.setdefault("width", valid.width)
+        section.setdefault("columns", valid.columns)
+        for item, card in zip(section.get("items", []), valid.items):
+            migrate_icon_field(item)
+            if card.url != item.get("url", ""):
+                item["url"] = card.url
+            if card.type == "info" and not item.get("icon"):
+                item["icon"] = card.icon
     normalized = leading_comments(original) + tomlkit.dumps(format_document(document))
     if normalized != original:
         if path.read_text(encoding="utf-8-sig") != original:
@@ -339,6 +351,8 @@ def collect_icon_updates(path: Path, root: Path) -> tuple[str, list]:
 def apply_icon_updates(path: Path, original: str, updates: list) -> str | None:
     if path.read_text(encoding="utf-8-sig") != original:
         return None  # 抓取期间有新编辑，交给下一轮，绝不覆盖用户配置。
+    if not updates:
+        return original
     document = tomlkit.parse(original)
     for section in document.get("sections", []):
         for item in section.get("items", []):

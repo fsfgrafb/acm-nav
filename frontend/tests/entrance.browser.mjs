@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 
 const browser = await chromium.launch({ headless: true });
-const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:18921';
+const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:18922';
 try {
   for (const delay of [0, 350, 2200]) {
     const page = await browser.newPage();
@@ -19,7 +19,8 @@ try {
       await route.continue();
     });
     for (let navigation=0; navigation<2; navigation++) {
-      await page.goto(origin, {waitUntil:'load'});
+      if (navigation) await page.reload();
+      else await page.goto(origin);
       await page.waitForSelector('dialog', {state:'attached'});
       const after = await page.evaluate(() => [...document.querySelectorAll('.service-section,.nav-card')].map(e => {
         const a=e.getAnimations()[0]; return {start:a?.startTime,opacity:getComputedStyle(e).opacity};
@@ -45,4 +46,16 @@ try {
   await reduced.goto(origin); await reduced.waitForSelector('dialog',{state:'attached'});
   assert.equal(await reduced.locator('.nav-card').first().evaluate(e=>getComputedStyle(e).opacity),'1');
   console.log('reduced motion: passed'); await reduced.close();
+  if (!process.env.TEST_ORIGIN) {
+    const page = await browser.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {value: {writeText(value) { window.copied = value; }}});
+    });
+    await page.goto(origin);
+    await page.locator('button.nav-card').first().click();
+    await page.locator('.code-block').hover();
+    await page.locator('.code-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), 'int a;\n\n  int b;\n');
+    console.log('multiline copy: passed');
+  }
 } finally {await browser.close();}

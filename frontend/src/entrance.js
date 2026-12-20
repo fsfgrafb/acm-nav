@@ -5,21 +5,21 @@ export function captureEntrance(root) {
   const capturedAt = performance.now();
   const startedAt = window.navEntranceStartedAt ?? capturedAt;
   const saved = Array.from(root.querySelectorAll(selector), element => {
-    const style = getComputedStyle(element);
     const animation = element.getAnimations?.().find(entry => names.has(entry.animationName));
     return {
-      animation, startTime: animation?.startTime, delay: parseFloat(style.animationDelay) * 1000 || 0,
-      duration: parseFloat(style.animationDuration) * 1000 || 0,
+      running: !!animation, startTime: animation?.startTime,
+      delay: animation ? 0 : parseFloat(getComputedStyle(element).animationDelay) * 1000 || 0,
       elapsed: animation ? animation.currentTime : capturedAt - startedAt,
       native: typeof element.getAnimations === 'function',
     };
   });
   return nextRoot => {
+    if (!saved.length) return;
     nextRoot.querySelectorAll(selector).forEach((element, index) => {
       const previous = saved[index];
       if (!previous) return;
       const animation = element.getAnimations?.().find(entry => names.has(entry.animationName));
-      if (animation && previous.animation) {
+      if (animation && previous.running) {
         if (previous.startTime != null) animation.startTime = previous.startTime;
         else animation.currentTime = (previous.elapsed || 0) + performance.now() - capturedAt;
       } else if (animation && previous.native) {
@@ -29,5 +29,6 @@ export function captureEntrance(root) {
         element.style.animationDelay = `${previous.delay - elapsed}ms`;
       }
     });
+    saved.length = 0;
   };
 }

@@ -134,9 +134,9 @@ class LiveSite:
         self.revision = 0
         self.build = ""
         self.changed = asyncio.Condition()
+        self.stopping = False
         self.icon_download = None
         self.icon_download_pending = False
-        self.known_config = None
         self.known_config_fingerprint = None
 
     def refresh(self):
@@ -153,7 +153,6 @@ class LiveSite:
         self.build = hashlib.sha256(repr(fingerprint(files)).encode()).hexdigest()[:16]
 
     def remember_config(self):
-        self.known_config = self.config.read_text(encoding="utf-8-sig")
         self.known_config_fingerprint = fingerprint([self.config])
 
     def queue_icon_download(self):
@@ -171,8 +170,7 @@ class LiveSite:
                         self.icon_download_pending = True
                         continue
                     # 自己写回 icon 不算新的用户编辑，防止无限重抓。
-                    self.known_config = content
-                    self.known_config_fingerprint = fingerprint([self.config])
+                    self.remember_config()
                     self.refresh()
                     async with self.changed:
                         self.changed.notify_all()
@@ -205,7 +203,9 @@ class LiveSite:
         }
 
     async def watch(self):
-        paths = [self.config, self.root / "frontend", self.root / "static"]
+        output = frontend_root(self.root)
+        paths = [self.config, output / "index.html", output / "site.css", output / "assets",
+                 output / "icons", output / "resources", self.root / "static"]
         previous = ()  # 首轮也扫描，捕获启动任务期间发生的文件变化。
         while True:
             await asyncio.sleep(0.5)
@@ -218,19 +218,11 @@ class LiveSite:
             if current != stable:
                 continue
             previous = stable
-            try:
-                content = self.config.read_text(encoding="utf-8-sig")
-            except OSError:
-                content = None
-            config_changed = (
-                content != self.known_config
-                or fingerprint([self.config]) != self.known_config_fingerprint
-            )
+            config_changed = fingerprint([self.config]) != self.known_config_fingerprint
             self.refresh()
-            if self.error is None:
+            if self.error is None and config_changed:
                 self.remember_config()
-                if config_changed:
-                    self.queue_icon_download()
+                self.queue_icon_download()
             async with self.changed:
                 self.changed.notify_all()
 
@@ -332,18 +324,21 @@ def create_app(root: Path = ROOT, config: Path | None = None) -> FastAPI:
 
     @app.get("/api/events")
     async def events(request: Request):
-        visits.visit()
-
         async def stream():
-            revision = None
+            revision = count = None
             while True:
                 # 先检查版本再等待，避免检查和订阅之间漏掉更新。
                 async with live.changed:
-                    if revision == live.revision:
+                    if not live.stopping and revision == live.revision:
                         with suppress(TimeoutError):
                             await asyncio.wait_for(live.changed.wait(), 15)
-                    revision = live.revision
-                # 心跳时也重新检查权限，名单移除无需重新打开网页。
+                    if live.stopping:
+                        return
+                # 空闲时只发送 SSE 注释，配置或计数变化时才发送完整快照。
+                if revision == live.revision and count == visits.count:
+                    yield ": keepalive\n\n"
+                    continue
+                revision, count = live.revision, visits.count
                 yield (
                     "data: "
                     + json.dumps(payload(request), ensure_ascii=False)
@@ -389,6 +384,7 @@ def create_app(root: Path = ROOT, config: Path | None = None) -> FastAPI:
         if not path.is_file():
             raise HTTPException(404)
         template = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        visits.visit()
         return HTMLResponse(initial_document(template, payload(request)), headers=NO_CACHE)
 
     return app
@@ -407,6 +403,15 @@ if __name__ == "__main__":
     except (ValueError, OSError):
         # 首次配置损坏时仍启动，修正后自动恢复。
         settings = Server()
-    uvicorn.run(
-        "backend.main:app", host=settings.host, port=settings.port, proxy_headers=False
-    )
+    class NavServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            # Uvicorn 等待连接结束后才退出 lifespan，需提前唤醒 SSE。
+            live = app.state.live
+            async with live.changed:
+                live.stopping = True
+                live.changed.notify_all()
+            await super().shutdown(sockets)
+
+    NavServer(uvicorn.Config(
+        app, host=settings.host, port=settings.port, proxy_headers=False
+    )).run()
